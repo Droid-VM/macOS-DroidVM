@@ -1295,8 +1295,8 @@ index 96f36cc..10a4aee 100644
  
  #define VM_MAX_SWAP_FILE_NUM            100
 +/* port: the macOS-target code at vm_swap_init() still scales by these; values as the !XNU_TARGET_OS_OSX branch gives a non-large-memory device */
-+#define VM_MAX_SWAP_FILE_SWAP_ENABLED_NUM (4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
-+#define VM_MIN_SWAP_FILE_SWAP_ENABLED_NUM (4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
++#define VM_MAX_SWAP_FILE_SWAP_ENABLED_NUM (2ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
++#define VM_MIN_SWAP_FILE_SWAP_ENABLED_NUM (2ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
 +#define VM_SWAP_MIN_VOLUME_CAPACITY (128ULL * (1ULL << 30))
  #define VM_SWAPFILE_DELAYED_TRIM_MAX    128
  

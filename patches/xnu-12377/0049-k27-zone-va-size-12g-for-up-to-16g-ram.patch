@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: KhanhNguyen9872 <khanhnguyen9872@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 03:50:00 +0000
+Subject: [PATCH 49/49] k27: lower ZONE_MAP_VA_SIZE from 24 GiB to 12 GiB for 12-16 GiB RAM VMs
+
+The 4 KiB BCM2837 kernel layout has a 48 GiB KVA window
+(0xfffffff007004000..0xfffffffc00000000) shared by the linear physmap and
+kernel submaps. With ZONE_MAP_MAX already capped at 8 GiB, reserving 24 GiB
+of VA for zones leaves insufficient KVA for 12-16 GiB guests and underflows
+kmem_add_extra_claims. Lowering ZONE_MAP_VA_SIZE to 12 GiB frees +12 GiB of
+KVA (leaving ~12.5 GiB free at 12 GiB RAM and ~8.5 GiB free at 16 GiB RAM).
+---
+ osfmk/kern/zalloc.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 1111111..2222222 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -172,7 +172,7 @@
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+ #else
+ #define ZONE_MAP_MAX            (8ULL << 30)
+-#define ZONE_MAP_VA_SIZE        (24ULL << 30)
++#define ZONE_MAP_VA_SIZE        (12ULL << 30)
+ #endif
+ 
+ __enum_closed_decl(zm_len_t, uint16_t, {
+-- 
+2.43.0
