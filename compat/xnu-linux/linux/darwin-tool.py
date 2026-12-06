@@ -86,7 +86,7 @@ def main():
         # kexts take their flags from), so the record is written by the driver alone (-fdriver-only: the same record, that option
         # in it removed) and the compile goes through ccache without it.
         ccache = os.environ.get("MACOS_CCACHE")
-        if ccache and "-c" in args and not command[0].startswith("/Volumes/"):
+        if ccache and "-c" in args and not command[0].startswith("/Volumes/") and not any(a.endswith((".s", ".S")) for a in args):
             record, rest, index = None, [], 0
             while index < len(args):
                 if args[index] == "-MJ":
