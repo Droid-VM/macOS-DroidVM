@@ -42,3 +42,7 @@ same binary named Weather reads 0, and Weather opened normally shows moving clou
 WebKit GPU process's sandbox reads that directory but maps code only from `/System/Library/Extensions`, so it had no Metal
 device and its offscreen drawing (opacity, CSS filters, masks) came out blank: Bilibili's player icons. On-device
 (2026-11-15): the GPU process maps NativeAdrenoMetal and every row of an opacity/filter/mask test page draws.
+
+`k27-large-ram-16gb-kva-sizing.patch` follows `gpu-bundles-sandbox-map.patch`. Raises `BOOTSTRAP_TABLE_SIZE` from 16 to 40
+pages, trims `VM_MAX_SWAP_FILE_NUM` to 2 (2 GiB swap-enabled cap), and lowers `ZONE_MAP_VA_SIZE` from 24 GiB to 12 GiB so
+4 KiB XNU guests with 8-16 GiB RAM boot without exhausting bootstrap page tables or underflowing `kmem_add_extra_claims`.

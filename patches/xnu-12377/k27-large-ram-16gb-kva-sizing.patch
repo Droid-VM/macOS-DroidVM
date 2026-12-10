@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: KhanhNguyen9872 <khanhnguyen9872@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 03:50:00 +0000
+Subject: [PATCH] k27: support >6 GiB (up to 16 GiB) guest RAM on 4K XNU
+
+On the 4 KiB BCM2837 kernel layout, the 48 GiB KVA window
+(0xfffffff007004000..0xfffffffc00000000) is shared by the linear physmap and
+kernel submaps:
+- Raise BOOTSTRAP_TABLE_SIZE from 16 to 40 pages so bootstrap L2 tables cover
+  up to ~18 GiB of physical RAM cleanly.
+- Cap VM_MAX_SWAP_FILE_NUM at 2 and swap-enabled limits at 2 GiB so compressor
+  backing-store KVA reservations leave headroom for 8-16 GiB guests.
+- Lower ZONE_MAP_VA_SIZE from 24 GiB to 12 GiB (with ZONE_MAP_MAX already
+  capped at 8 GiB) to free +12 GiB of KVA and prevent kmem_add_extra_claims
+  underflow on 12-16 GiB guests.
+---
+ osfmk/arm/pmap/pmap.h                    | 6 +++---
+ osfmk/kern/zalloc.c                      | 2 +-
+ osfmk/vm/vm_compressor_backing_store.c   | 6 +++---
+ 3 files changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index 0bd7332..1a2b3c4 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -115,10 +115,10 @@
+  * Upper limit on how many pages can be consumed by bootstrap page tables
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-/* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
+- * The physical and virtual bases may each straddle an extra 1 GiB region.
++/* Native 4 KiB: two roots, TTBR0 L0, plus up to 37 L2 pages (~18 GiB RAM).
++ * Sized so 8-16+ GiB Gunyah VMs boot cleanly.
+  */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 40)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 1111111..2222222 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -172,7 +172,7 @@
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+ #else
+ #define ZONE_MAP_MAX            (8ULL << 30)
+-#define ZONE_MAP_VA_SIZE        (24ULL << 30)
++#define ZONE_MAP_VA_SIZE        (12ULL << 30)
+ #endif
+ 
+ __enum_closed_decl(zm_len_t, uint16_t, {
+diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_backing_store.c
+index 03e234d..5a6b7c8 100644
+--- a/osfmk/vm/vm_compressor_backing_store.c
++++ b/osfmk/vm/vm_compressor_backing_store.c
+@@ -172,9 +172,9 @@ boolean_t vm_swap_force_defrag = FALSE, vm_swap_force_reclaim = FALSE;
+ 
+ #else /* !XNU_TARGET_OS_OSX */
+ 
+-#define VM_MAX_SWAP_FILE_NUM            5 /* port: 100 swap files reserve ~150 GB of kernel VA for the compressor, more than this 4 KiB-page layout has */
++#define VM_MAX_SWAP_FILE_NUM            2 /* port: 100 swap files reserve ~150 GB KVA; 2 swap files (~4.4 GB KVA) leaves headroom for 10-12 GiB RAM on 4 KiB layout */
+ /* port: the macOS-target code at vm_swap_init() still scales by these; values as the !XNU_TARGET_OS_OSX branch gives a non-large-memory device */
+-#define VM_MAX_SWAP_FILE_SWAP_ENABLED_NUM (4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
+-#define VM_MIN_SWAP_FILE_SWAP_ENABLED_NUM (4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
++#define VM_MAX_SWAP_FILE_SWAP_ENABLED_NUM (2ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
++#define VM_MIN_SWAP_FILE_SWAP_ENABLED_NUM (2ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
+ #define VM_SWAP_MIN_VOLUME_CAPACITY (128ULL * (1ULL << 30))
+ #define VM_SWAPFILE_DELAYED_TRIM_MAX    128

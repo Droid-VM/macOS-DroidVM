@@ -3877,10 +3877,10 @@ index f9e841f..0bd7332 100644
   */
  #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
 +#elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
-+/* Native 4 KiB: two roots, TTBR0 L0, plus up to 37 L2 pages (~18 GiB RAM).
-+ * Sized so 8-16+ GiB Gunyah VMs boot cleanly.
++/* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
++ * The physical and virtual bases may each straddle an extra 1 GiB region.
 + */
-+#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 40)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
  #else /* defined(ARM_LARGE_MEMORY) */
  #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
  #endif /* defined(ARM_LARGE_MEMORY) */
