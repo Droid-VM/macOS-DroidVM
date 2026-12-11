@@ -1,0 +1,330 @@
+diff --git a/ArmDTPlatform.cpp b/ArmDTPlatform.cpp
+index b6d41d0..bbc71bf 100644
+--- a/ArmDTPlatform.cpp
++++ b/ArmDTPlatform.cpp
+@@ -15,8 +15,15 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/pwr_mgt/IOPMPowerSource.h>
++#include <libkern/c++/OSBoolean.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSIterator.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSSymbol.h>
+ #include <pexpert/pexpert.h>
+ 
+ // Observation counters describe actual published nubs, not started drivers.
+@@ -30,6 +37,8 @@ volatile uint32_t armdt_platform_nvram_proxy = 0;
+ volatile uint32_t armdt_platform_device_count = 0;
+ }
+ 
++class DroidVMGoldfishBattery;
++
+ class ArmDTPlatform : public IODTPlatformExpert {
+   OSDeclareDefaultStructors (ArmDTPlatform)
+ public:
+@@ -40,10 +49,241 @@ public:
+   long getGMTTimeOfDay (void) override;
+ private:
+   IOMemoryMap *fRTC = nullptr;
++  DroidVMGoldfishBattery *fBattery = nullptr;
+   bool hasNVRAMProxy (IOService *provider);
+   bool createDeviceNubs (IOService *provider);
++  void initGoldfishBattery (void);
+ };
+ 
++// Goldfish Battery MMIO driver for crosvm/Gunyah (fixed low-MMIO page 0x9000).
++// Publishes a standard IOPMPowerSource so macOS powerd, pmset -g batt, and the
++// menu bar battery indicator reflect the host Android battery in real time.
++static constexpr IOPhysicalAddress kGoldfishBatPhys = 0x9000ULL;
++static constexpr IOByteCount       kGoldfishBatSize = 0x1000;
++static constexpr uint32_t kBatIntStatus     = 0x00;
++static constexpr uint32_t kBatIntEnable     = 0x04;
++static constexpr uint32_t kBatAcOnline      = 0x08;
++static constexpr uint32_t kBatStatus        = 0x0C; // 1=charging, 2=discharging, 3=not_charging
++static constexpr uint32_t kBatPresent       = 0x14;
++static constexpr uint32_t kBatCapacity      = 0x18; // 0..100 percent
++static constexpr uint32_t kBatVoltage       = 0x1C; // uV (or mV)
++static constexpr uint32_t kBatChargeCounter = 0x24; // uAh
++static constexpr uint32_t kBatCurrentNow    = 0x30; // uA (or mA)
++static constexpr uint32_t kBatChargeFull    = 0x38; // uAh
++static constexpr uint32_t kBatIntMask       = 0x03;
++
++static inline uint32_t goldfishBatRead32 (uintptr_t base, uint32_t offset)
++{
++  uint32_t val;
++  const uintptr_t addr = base + offset;
++  __asm__ volatile ("ldr %w0, [%1]" : "=r" (val) : "r" (addr) : "memory");
++  return val;
++}
++
++static inline void goldfishBatWrite32 (uintptr_t base, uint32_t offset, uint32_t val)
++{
++  const uintptr_t addr = base + offset;
++  __asm__ volatile ("str %w0, [%1]\n\tdsb sy" : : "r" (val), "r" (addr) : "memory");
++}
++
++class DroidVMGoldfishBattery : public IOPMPowerSource {
++  OSDeclareDefaultStructors (DroidVMGoldfishBattery)
++public:
++  bool startWithMap (IOService *provider, IOMemoryMap *map);
++  void free (void) override;
++private:
++  IOMemoryMap *fMap = nullptr;
++  IOWorkLoop *fWorkLoop = nullptr;
++  IOTimerEventSource *fTimer = nullptr;
++  const OSSymbol *fFullyChargedKey = nullptr;
++  const OSSymbol *fDesignCapKey = nullptr;
++  const OSSymbol *fRawCurKey = nullptr;
++  const OSSymbol *fRawMaxKey = nullptr;
++  uint32_t fLastPresent = 0xFFFFFFFFU;
++  uint32_t fLastAc = 0xFFFFFFFFU;
++  uint32_t fLastStatus = 0xFFFFFFFFU;
++  uint32_t fLastCap = 0xFFFFFFFFU;
++  uint32_t fLastVolt = 0xFFFFFFFFU;
++  int32_t  fLastAmps = 0x7FFFFFFF;
++  static void onTimer (OSObject *owner, IOTimerEventSource *sender);
++  void pollBattery (bool force);
++};
++
++OSDefineMetaClassAndStructors (DroidVMGoldfishBattery, IOPMPowerSource)
++
++bool DroidVMGoldfishBattery::startWithMap (IOService *provider, IOMemoryMap *map)
++{
++  if (!IOPMPowerSource::init ()) {
++    return false;
++  }
++  fMap = map;
++  fMap->retain ();
++  setName ("DroidVMGoldfishBattery");
++
++  fFullyChargedKey = OSSymbol::withCString ("FullyCharged");
++  fDesignCapKey    = OSSymbol::withCString ("DesignCapacity");
++  fRawCurKey       = OSSymbol::withCString ("AppleRawCurrentCapacity");
++  fRawMaxKey       = OSSymbol::withCString ("AppleRawMaxCapacity");
++
++  if (const OSSymbol *s = OSSymbol::withCString ("DroidVM")) {
++    setManufacturer (const_cast<OSSymbol *> (s));
++    s->release ();
++  }
++  if (const OSSymbol *s = OSSymbol::withCString ("GoldfishBattery")) {
++    setModel (const_cast<OSSymbol *> (s));
++    s->release ();
++  }
++  if (const OSSymbol *s = OSSymbol::withCString ("DROIDVM-BAT-0")) {
++    setSerial (const_cast<OSSymbol *> (s));
++    s->release ();
++  }
++  setCycleCount (1);
++
++  if (!attach (provider)) {
++    return false;
++  }
++
++  // Writing BATTERY_INT_MASK activates crosvm's host Android power monitor thread.
++  goldfishBatWrite32 (fMap->getVirtualAddress (), kBatIntEnable, kBatIntMask);
++  pollBattery (true);
++  registerService ();
++
++  fWorkLoop = IOWorkLoop::workLoop ();
++  if (fWorkLoop != nullptr) {
++    fTimer = IOTimerEventSource::timerEventSource (this, &DroidVMGoldfishBattery::onTimer);
++    if (fTimer != nullptr) {
++      if (fWorkLoop->addEventSource (fTimer) == kIOReturnSuccess) {
++        fTimer->setTimeoutMS (1000);
++      }
++    }
++  }
++  return true;
++}
++
++void DroidVMGoldfishBattery::onTimer (OSObject *owner, IOTimerEventSource *sender)
++{
++  DroidVMGoldfishBattery *self = OSDynamicCast (DroidVMGoldfishBattery, owner);
++  if (self != nullptr) {
++    self->pollBattery (false);
++  }
++  if (sender != nullptr) {
++    sender->setTimeoutMS (5000);
++  }
++}
++
++void DroidVMGoldfishBattery::pollBattery (bool force)
++{
++  if (fMap == nullptr) {
++    return;
++  }
++  const uintptr_t base = fMap->getVirtualAddress ();
++  (void)goldfishBatRead32 (base, kBatIntStatus); // clear any pending interrupt bit
++  const uint32_t present    = goldfishBatRead32 (base, kBatPresent);
++  const uint32_t acOnline   = goldfishBatRead32 (base, kBatAcOnline);
++  const uint32_t status     = goldfishBatRead32 (base, kBatStatus);
++  uint32_t cap              = goldfishBatRead32 (base, kBatCapacity);
++  const uint32_t rawVolt    = goldfishBatRead32 (base, kBatVoltage);
++  const int32_t  rawCur     = static_cast<int32_t> (goldfishBatRead32 (base, kBatCurrentNow));
++  const uint32_t rawCounter = goldfishBatRead32 (base, kBatChargeCounter);
++  const uint32_t rawFull    = goldfishBatRead32 (base, kBatChargeFull);
++
++  if (cap > 100U) {
++    cap = 100U;
++  }
++  const uint32_t voltMv = (rawVolt > 100000U) ? (rawVolt / 1000U) : ((rawVolt > 0U) ? rawVolt : 4000U);
++  int32_t curMa = (rawCur > 20000 || rawCur < -20000) ? (rawCur / 1000) : rawCur;
++  const bool installed = (present != 0U);
++  const bool ac = (acOnline != 0U);
++  const bool charging = (installed && status == 1U);
++  const bool fullyCharged = (installed && ac && (cap >= 100U || (status == 3U && cap >= 98U)));
++
++  if (charging && curMa < 0) {
++    curMa = -curMa;
++  } else if (!charging && !ac && curMa > 0) {
++    curMa = -curMa;
++  }
++
++  const bool coreChanged = force ||
++      (present != fLastPresent) || (acOnline != fLastAc) ||
++      (status != fLastStatus) || (cap != fLastCap);
++  const uint32_t vDiff = (voltMv > fLastVolt) ? (voltMv - fLastVolt) : (fLastVolt - voltMv);
++  const int32_t aDiff = (curMa > fLastAmps) ? (curMa - fLastAmps) : (fLastAmps - curMa);
++  if (!coreChanged && vDiff < 50U && aDiff < 100) {
++    return;
++  }
++
++  fLastPresent = present;
++  fLastAc = acOnline;
++  fLastStatus = status;
++  fLastCap = cap;
++  fLastVolt = voltMv;
++  fLastAmps = curMa;
++
++  const uint32_t designMah = (rawFull > 50000U) ? (rawFull / 1000U) : 5000U;
++  const uint32_t rawCurMah = (rawCounter > 50000U) ? (rawCounter / 1000U) : ((designMah * cap) / 100U);
++
++  setBatteryInstalled (installed);
++  setExternalConnected (ac);
++  setExternalChargeCapable (ac);
++  setIsCharging (charging);
++  setAtWarnLevel (installed && !ac && cap <= 20U);
++  setAtCriticalLevel (installed && !ac && cap <= 5U);
++  setCurrentCapacity (cap);
++  setMaxCapacity (100U);
++  setVoltage (voltMv);
++  setAmperage (curMa);
++  setTimeRemaining (-1);
++
++  if (fFullyChargedKey != nullptr) {
++    setPSProperty (fFullyChargedKey, fullyCharged ? kOSBooleanTrue : kOSBooleanFalse);
++  }
++  if (fDesignCapKey != nullptr) {
++    if (OSNumber *n = OSNumber::withNumber (designMah, 32)) {
++      setPSProperty (fDesignCapKey, n);
++      n->release ();
++    }
++  }
++  if (fRawCurKey != nullptr) {
++    if (OSNumber *n = OSNumber::withNumber (rawCurMah, 32)) {
++      setPSProperty (fRawCurKey, n);
++      n->release ();
++    }
++  }
++  if (fRawMaxKey != nullptr) {
++    if (OSNumber *n = OSNumber::withNumber (designMah, 32)) {
++      setPSProperty (fRawMaxKey, n);
++      n->release ();
++    }
++  }
++
++  updateStatus ();
++}
++
++void DroidVMGoldfishBattery::free (void)
++{
++  if (fTimer != nullptr) {
++    fTimer->cancelTimeout ();
++    if (fWorkLoop != nullptr) {
++      fWorkLoop->removeEventSource (fTimer);
++    }
++    fTimer->release ();
++    fTimer = nullptr;
++  }
++  if (fWorkLoop != nullptr) {
++    fWorkLoop->release ();
++    fWorkLoop = nullptr;
++  }
++  if (fMap != nullptr) {
++    fMap->release ();
++    fMap = nullptr;
++  }
++  if (fFullyChargedKey != nullptr) { fFullyChargedKey->release (); fFullyChargedKey = nullptr; }
++  if (fDesignCapKey != nullptr)    { fDesignCapKey->release ();    fDesignCapKey = nullptr; }
++  if (fRawCurKey != nullptr)       { fRawCurKey->release ();       fRawCurKey = nullptr; }
++  if (fRawMaxKey != nullptr)       { fRawMaxKey->release ();       fRawMaxKey = nullptr; }
++  IOPMPowerSource::free ();
++}
++
+ OSDefineMetaClassAndStructors (ArmDTPlatform, IODTPlatformExpert)
+ 
+ // Serialized empty name lists: XNU's processTopLevel() treats a null pointer
+@@ -140,6 +380,50 @@ long ArmDTPlatform::getGMTTimeOfDay (void)
+   return seconds;
+ }
+ 
++void ArmDTPlatform::initGoldfishBattery (void)
++{
++  unsigned batEnable = 1;
++  PE_parse_boot_argn ("droidvm-battery", &batEnable, sizeof (batEnable));
++  if (batEnable == 0) {
++    return;
++  }
++  IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress (
++      kGoldfishBatPhys, kGoldfishBatSize, kIODirectionInOut);
++  if (desc == nullptr) {
++    return;
++  }
++  IOMemoryMap *map = desc->map (kIOMapAnywhere | kIOMapInhibitCache);
++  desc->release ();
++  if (map == nullptr) {
++    return;
++  }
++  const uintptr_t base = map->getVirtualAddress ();
++  const uint32_t present = goldfishBatRead32 (base, kBatPresent);
++  const uint32_t cap     = goldfishBatRead32 (base, kBatCapacity);
++  const uint32_t volt    = goldfishBatRead32 (base, kBatVoltage);
++  const uint32_t ac      = goldfishBatRead32 (base, kBatAcOnline);
++  const uint32_t status  = goldfishBatRead32 (base, kBatStatus);
++  if (present == 0U && cap == 0U && volt == 0U && ac == 0U && status == 0U) {
++    IOLog ("ArmDTPlatform: Goldfish battery not present at 0x9000\n");
++    map->release ();
++    return;
++  }
++  DroidVMGoldfishBattery *bat = new DroidVMGoldfishBattery;
++  if (bat == nullptr) {
++    map->release ();
++    return;
++  }
++  if (!bat->startWithMap (this, map)) {
++    bat->release ();
++    map->release ();
++    return;
++  }
++  map->release (); // DroidVMGoldfishBattery retains its own reference
++  fBattery = bat;
++  IOLog ("ArmDTPlatform: Goldfish battery attached at 0x9000 (present=%u ac=%u status=%u cap=%u%%)\n",
++      present, ac, status, cap);
++}
++
+ static void platformStageReset (void)
+ {
+   // PSCI SYSTEM_RESET via the same SMC conduit as the entry reset probe.
+@@ -234,6 +518,7 @@ bool ArmDTPlatform::configure (IOService *provider)
+     platformStageReset ();
+   }
+   registerService ();
++  initGoldfishBattery ();
+   if (platformStage == 5) {
+     platformStageReset ();
+   }
