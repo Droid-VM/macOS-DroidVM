@@ -1,0 +1,188 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 0ec9fde..f2bd5d9 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -12,7 +12,8 @@
+ extern "C" void rtclock_intr (unsigned int);
+ // Kernel-internal entries used for secondary CPU startup (Darwin 23 osfmk).
+ extern "C" vm_offset_t ml_static_vtop (vm_offset_t);
+-extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], const_boot_args[];
++extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], CpuDataEntries[], const_boot_args[], bootstrap_pagetables[];
++extern "C" uint64_t cpu_ttep;
+ extern "C" kern_return_t processor_start (processor_t);
+ extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t), void *, thread_t *);
+ extern "C" void thread_deallocate (thread_t);
+@@ -43,7 +44,8 @@ volatile uint32_t armcpu_smp_requested = 0, armcpu_smp_running = 0, armcpu_smp_c
+ volatile uint32_t armcpu_smp_step[8], armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr[8], armcpu_smp_fail[8], armcpu_boot_mpidr = 0;
+ // System registers seen on each secondary core at initCPU entry: CurrentEL, SCTLR_EL1, TCR_EL1, MAIR_EL1 (low words), MIDR_EL1.
+ volatile uint32_t armcpu_smp_sys[8][5], armcpu_boot_sys[5];
+-volatile int32_t armcpu_smp_psci_rc[8];
++volatile int32_t armcpu_smp_psci_rc[8], armcpu_smp_aff_info[8];
++volatile uint32_t armcpu_present_cpus = 0;
+ }
+ 
+ #define ARMCPU_SMP_SLOTS 8
+@@ -198,6 +200,41 @@ volatile uint64_t armcpu_spi_unhandled = 0;
+ volatile uint32_t armcpu_spi_unhandled_id = 0;
+ }
+ 
++static bool psciConduit (bool *hvc);
++static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, uint64_t c);
++
++// Queries PSCI_AFFINITY_INFO (SMC64 0xC4000004, fallback SMC32 0x84000004).
++// Returns >= 0 (ON/OFF/ON_PENDING) if vCPU exists, -2 (INVALID_PARAMETERS) if absent, -1 if unsupported.
++static int64_t psciAffinityInfo (uint64_t targetAff)
++{
++  bool hvc = true;
++  if (!psciConduit (&hvc)) { return -1; }
++  int64_t rc = psciCall (hvc, 0xc4000004ULL, targetAff & 0xff00ffffffULL, 0, 0);
++  if (rc == -1) {
++    rc = psciCall (hvc, 0x84000004ULL, targetAff & 0xff00ffffffULL, 0, 0);
++  }
++  return rc;
++}
++
++// Counts live vCPUs in this VM (1..ARMCPU_SMP_SLOTS) using PSCI_AFFINITY_INFO.
++// Returns 0 if PSCI_AFFINITY_INFO is unsupported so callers fall back to static ADT sizing.
++static uint32_t countPresentVcpus (void)
++{
++  uint64_t bootMpidr = 0;
++  __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (bootMpidr));
++  if (psciAffinityInfo (bootMpidr) < 0) { return 0; }
++  uint32_t count = 1;
++  for (uint32_t i = 1; i < ARMCPU_SMP_SLOTS; i++) {
++    int64_t rc = psciAffinityInfo (i);
++    if (rc >= 0) {
++      count++;
++    } else if (rc != -2) {
++      return 0;
++    }
++  }
++  return count;
++}
++
+ IOService *ArmCpu::probe (IOService *provider, SInt32 *score)
+ {
+   OSData *type = OSDynamicCast (OSData, provider->getProperty ("device_type"));
+@@ -209,12 +246,22 @@ IOService *ArmCpu::probe (IOService *provider, SInt32 *score)
+     return nullptr;
+   }
+   memcpy (&id, reg->getBytesNoCopy (), sizeof (id));
+-  if (ml_get_cpu_number (id) != ml_get_boot_cpu_number ()) {
++  const int logId = ml_get_cpu_number (id);
++  if (logId != ml_get_boot_cpu_number ()) {
+     unsigned smp = 0;
+     PE_parse_boot_argn ("sheng-smp", &smp, sizeof (smp));
+-    if (smp == 0 || ml_get_cpu_number (id) < 0 || ml_get_cpu_number (id) >= ARMCPU_SMP_SLOTS) {
++    if (smp == 0 || logId < 0 || logId >= ARMCPU_SMP_SLOTS) {
+       return nullptr; // Secondary startup is opt-in (sheng-smp=1).
+     }
++    unsigned skipAffProbe = 0;
++    PE_parse_boot_argn ("armcpu-skip-aff-probe", &skipAffProbe, sizeof (skipAffProbe));
++    if (skipAffProbe == 0) {
++      int64_t affRc = psciAffinityInfo (static_cast<uint64_t> (id));
++      armcpu_smp_aff_info[logId] = static_cast<int32_t> (affRc);
++      if (affRc == -2) {
++        return nullptr; // Absent in current VM core count; skip cleanly for flexible 1..8 cores.
++      }
++    }
+   }
+   return IOCPU::probe (provider, score);
+ }
+@@ -259,10 +306,28 @@ bool ArmCpu::mapGic (void)
+       return false;
+     }
+   }
++  const uint64_t distPhys = bus[1] + regions[0] - bus[0];
++  uint64_t rdPhys = bus[1] + regions[2] - bus[0];
++  uint64_t rdSize = regions[3];
++  // crosvm/Gunyah places the GICv3 redistributor window immediately below GICD (0x3fff0000 - N*stride).
++  // When using an 8-core ADT with fewer vCPUs (e.g. 4..7), shrink rdPhys/rdSize to match the live vCPU count
++  // so wakeRedistributor() never reads unmapped MMIO below the actual redistributor base.
++  unsigned skipAffProbe = 0;
++  PE_parse_boot_argn ("armcpu-skip-aff-probe", &skipAffProbe, sizeof (skipAffProbe));
++  if (skipAffProbe == 0 && (rdPhys + rdSize) == distPhys) {
++    const uint32_t present = countPresentVcpus ();
++    armcpu_present_cpus = present;
++    const uint64_t stride = gRedistStride != 0 ? gRedistStride : 0x20000ULL;
++    const uint64_t dynSize = static_cast<uint64_t> (present) * stride;
++    if (present >= 1 && dynSize >= 0x20000ULL && dynSize <= rdSize) {
++      rdPhys = distPhys - dynSize;
++      rdSize = dynSize;
++    }
++  }
+   OSSharedPtr<IOMemoryDescriptor> distMemory (IOMemoryDescriptor::withPhysicalAddress (
+-      bus[1] + regions[0] - bus[0], regions[1], kIODirectionInOut), OSNoRetain);
++      distPhys, regions[1], kIODirectionInOut), OSNoRetain);
+   OSSharedPtr<IOMemoryDescriptor> rdMemory (IOMemoryDescriptor::withPhysicalAddress (
+-      bus[1] + regions[2] - bus[0], regions[3], kIODirectionInOut), OSNoRetain);
++      rdPhys, rdSize, kIODirectionInOut), OSNoRetain);
+   if (!distMemory || !rdMemory) {
+     return false;
+   }
+@@ -276,7 +341,7 @@ bool ArmCpu::mapGic (void)
+     return false;
+   }
+   redistBase = static_cast<uintptr_t> (redistributors->getVirtualAddress ());
+-  redistSize = regions[3];
++  redistSize = rdSize;
+   gDistMap = distributor;
+   gRedistMap = redistributors;
+   gDist = dist;
+@@ -470,6 +535,8 @@ bool ArmCpu::start (IOService *provider)
+   }
+   gController = controller;
+   // processor_boot() already invoked initCPU(true) through cpu_start().
++  IORegistryEntry::setProperty ("DroidVM-PresentCPUs", static_cast<uint64_t> (armcpu_present_cpus), 32);
++  IORegistryEntry::setProperty ("DroidVM-GICR-Size", static_cast<uint64_t> (redistSize), 64);
+   registerService ();
+   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
+   drainPending ();
+@@ -497,12 +564,15 @@ bool ArmCpu::finishSecondary (void)
+   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (static_cast<uint32_t> (affinity)));
+   info.cluster_type = ml_get_boot_cluster_type ();
+   info.powergate_latency = kArmCpuIdleLatencyNs;   // see the boot CPU's note
++  // XNU 12377 calls processor_boot() -> cpu_start() -> startCPU() inside ml_processor_register().
++  // Initialize CPU number, state, and step BEFORE registration so a fast secondary core is never
++  // overwritten back to Uninitalized after initCPU() sets kIOCPUStateRunning.
++  setCPUNumber (info.log_id);
++  setCPUState (kIOCPUStateUninitalized);
++  armcpu_smp_step[logicalId] = 2;
+   perfmon_interrupt_handler_func pmi = nullptr;
+   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
+   if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }
+-  setCPUNumber (info.log_id);
+-  armcpu_smp_step[logicalId] = 2;
+-  setCPUState (kIOCPUStateUninitalized);
+   registerService ();
+   startSecondary ();
+   return true;
+@@ -541,9 +611,14 @@ static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, ui
+ void ArmCpu::startThread (void *argument, wait_result_t)
+ {
+   ArmCpu *self = static_cast<ArmCpu *> (argument);
+-  armcpu_smp_step[self->logicalId] = 3;
+-  // Blocks until the new core reaches the scheduler; a core that never arrives only stalls this helper thread.
+-  processor_start (self->machProcessor);
++  // XNU 12377 already started this core inside ml_processor_register() -> processor_boot().
++  // Publish its true bring-up telemetry after allowing time for PSCI CPU_ON -> initCPU().
++  IOSleep (1000);
++  self->IORegistryEntry::setProperty ("DroidVM-SMP-AffInfo", static_cast<uint64_t> (static_cast<uint32_t> (armcpu_smp_aff_info[self->logicalId])), 32);
++  self->IORegistryEntry::setProperty ("DroidVM-SMP-Step", static_cast<uint64_t> (armcpu_smp_step[self->logicalId]), 32);
++  self->IORegistryEntry::setProperty ("DroidVM-SMP-Fail", static_cast<uint64_t> (armcpu_smp_fail[self->logicalId]), 32);
++  self->IORegistryEntry::setProperty ("DroidVM-SMP-PSCI-RC", static_cast<uint64_t> (static_cast<uint32_t> (armcpu_smp_psci_rc[self->logicalId])), 32);
++  self->IORegistryEntry::setProperty ("DroidVM-SMP-SeenMPIDR", static_cast<uint64_t> (armcpu_smp_seen_mpidr[self->logicalId]), 32);
+   thread_terminate (current_thread ());
+ }
+ 
+@@ -831,7 +906,10 @@ kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
+   uint64_t entry = static_cast<uint64_t> (ml_static_vtop (reinterpret_cast<vm_offset_t> (LowResetVectorBase)));
+   cleanToMemory (LowResetVectorBase, 0x10000);   // reset vector, start_cpu and the code up to the MMU enable
+   cleanToMemory (ResetHandlerData, 0x1000);
++  cleanToMemory (CpuDataEntries, 0x1000);
+   cleanToMemory (const_boot_args, 0x1000);
++  cleanToMemory (&cpu_ttep, 0x100);              // read with MMU off in common_start before MSR TTBR1_EL1
++  cleanToMemory (bootstrap_pagetables, 0x28000); // 40-page TTBR0/V=P bootstrap pool read before MMU enable
+   armcpu_smp_step[logicalId] = 4;
+   int64_t result = psciCall (hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, 0);
+   armcpu_smp_psci_rc[logicalId] = static_cast<int32_t> (result);
