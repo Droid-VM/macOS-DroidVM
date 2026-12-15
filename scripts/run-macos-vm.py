@@ -192,6 +192,11 @@ def make_adt(fdt, dram_size, unique_chip_id, output, cpu_regs='0', gpu=False, vi
                                     " ('reg', struct.pack('<QQ', address - ARMIO_BASE, size))])"
                                     " for props in fdt_nodes.values() if props.get('arm,primecell-periphid') == struct.pack('>I', 0x41030)"
                                     " for address, size in reg_pairs(props['reg'])],\n" + marker)
+        # crosvm's Goldfish Battery MMIO node (if present in FDT) is forwarded to /arm-io/battery for ArmDTPlatform.
+        text = text.replace(marker, "              *[node('battery', [('compatible', b'google,goldfish-battery\\0'),"
+                                    " ('reg', struct.pack('<QQ', address - ARMIO_BASE, size))])"
+                                    " for props in fdt_nodes.values() if b'google,goldfish-battery' in props.get('compatible', b'')"
+                                    " for address, size in reg_pairs(props['reg'])],\n" + marker)
         if os.environ.get('MACOS_PCIE') == '1':
             # MACOS_PCIE=1: Apple's own bridge, AppleVirtualPlatformPCIE (docs/k27-vmapple-pcie-msi-plan.md), takes /arm-io/pcie
             # (its personality on IOPlatformDevice: overlay/kext/AppleVirtualPlatformPCIE.json). It reads #address-cells 3 and

@@ -1,5 +1,5 @@
 diff --git a/ArmDTPlatform.cpp b/ArmDTPlatform.cpp
-index b6d41d0..bbc71bf 100644
+index b6d41d0..1c9edcc 100644
 --- a/ArmDTPlatform.cpp
 +++ b/ArmDTPlatform.cpp
 @@ -15,8 +15,15 @@
@@ -27,20 +27,22 @@ index b6d41d0..bbc71bf 100644
  class ArmDTPlatform : public IODTPlatformExpert {
    OSDeclareDefaultStructors (ArmDTPlatform)
  public:
-@@ -40,10 +49,241 @@ public:
+@@ -40,10 +49,250 @@ public:
    long getGMTTimeOfDay (void) override;
  private:
    IOMemoryMap *fRTC = nullptr;
++  IOMemoryMap *fBatteryMap = nullptr;
 +  DroidVMGoldfishBattery *fBattery = nullptr;
    bool hasNVRAMProxy (IOService *provider);
    bool createDeviceNubs (IOService *provider);
-+  void initGoldfishBattery (void);
- };
- 
-+// Goldfish Battery MMIO driver for crosvm/Gunyah (fixed low-MMIO page 0x9000).
-+// Publishes a standard IOPMPowerSource so macOS powerd, pmset -g batt, and the
-+// menu bar battery indicator reflect the host Android battery in real time.
-+static constexpr IOPhysicalAddress kGoldfishBatPhys = 0x9000ULL;
++  void initGoldfishBattery (IOService *provider);
++};
++
++// Goldfish Battery MMIO driver for crosvm/Gunyah.
++// Discovers its MMIO range from DT (`google,goldfish-battery`), falling back to
++// fixed low-MMIO 0x9000 only when the root DT explicitly identifies crosvm/Gunyah
++// (`droidvm,crosvm-gunyah`), never on QEMU virt where 0x9000 is NOR flash.
++static constexpr IOPhysicalAddress kGoldfishBatFallbackPhys = 0x9000ULL;
 +static constexpr IOByteCount       kGoldfishBatSize = 0x1000;
 +static constexpr uint32_t kBatIntStatus     = 0x00;
 +static constexpr uint32_t kBatIntEnable     = 0x04;
@@ -89,8 +91,8 @@ index b6d41d0..bbc71bf 100644
 +  int32_t  fLastAmps = 0x7FFFFFFF;
 +  static void onTimer (OSObject *owner, IOTimerEventSource *sender);
 +  void pollBattery (bool force);
-+};
-+
+ };
+ 
 +OSDefineMetaClassAndStructors (DroidVMGoldfishBattery, IOPMPowerSource)
 +
 +bool DroidVMGoldfishBattery::startWithMap (IOService *provider, IOMemoryMap *map)
@@ -125,8 +127,13 @@ index b6d41d0..bbc71bf 100644
 +    return false;
 +  }
 +
-+  // Writing BATTERY_INT_MASK activates crosvm's host Android power monitor thread.
-+  goldfishBatWrite32 (fMap->getVirtualAddress (), kBatIntEnable, kBatIntMask);
++  // Writing BATTERY_INT_MASK once activates crosvm's host Android power monitor thread;
++  // immediately clear BATTERY_INT_ENABLE and read INT_STATUS so level-triggered SPI 3
++  // is not left asserted between 5s polls (the monitor thread continues updating registers).
++  const uintptr_t base = fMap->getVirtualAddress ();
++  goldfishBatWrite32 (base, kBatIntEnable, kBatIntMask);
++  goldfishBatWrite32 (base, kBatIntEnable, 0U);
++  (void)goldfishBatRead32 (base, kBatIntStatus);
 +  pollBattery (true);
 +  registerService ();
 +
@@ -159,7 +166,7 @@ index b6d41d0..bbc71bf 100644
 +    return;
 +  }
 +  const uintptr_t base = fMap->getVirtualAddress ();
-+  (void)goldfishBatRead32 (base, kBatIntStatus); // clear any pending interrupt bit
++  (void)goldfishBatRead32 (base, kBatIntStatus);
 +  const uint32_t present    = goldfishBatRead32 (base, kBatPresent);
 +  const uint32_t acOnline   = goldfishBatRead32 (base, kBatAcOnline);
 +  const uint32_t status     = goldfishBatRead32 (base, kBatStatus);
@@ -189,7 +196,9 @@ index b6d41d0..bbc71bf 100644
 +      (present != fLastPresent) || (acOnline != fLastAc) ||
 +      (status != fLastStatus) || (cap != fLastCap);
 +  const uint32_t vDiff = (voltMv > fLastVolt) ? (voltMv - fLastVolt) : (fLastVolt - voltMv);
-+  const int32_t aDiff = (curMa > fLastAmps) ? (curMa - fLastAmps) : (fLastAmps - curMa);
++  const int64_t aDiff = (curMa > fLastAmps)
++      ? (static_cast<int64_t> (curMa) - static_cast<int64_t> (fLastAmps))
++      : (static_cast<int64_t> (fLastAmps) - static_cast<int64_t> (curMa));
 +  if (!coreChanged && vDiff < 50U && aDiff < 100) {
 +    return;
 +  }
@@ -269,26 +278,79 @@ index b6d41d0..bbc71bf 100644
  OSDefineMetaClassAndStructors (ArmDTPlatform, IODTPlatformExpert)
  
  // Serialized empty name lists: XNU's processTopLevel() treats a null pointer
-@@ -140,6 +380,50 @@ long ArmDTPlatform::getGMTTimeOfDay (void)
+@@ -121,6 +370,12 @@ bool ArmDTPlatform::createDeviceNubs (IOService *provider)
+         memcmp (compatible->getBytesNoCopy (), "arm,pl030", sizeof ("arm,pl030")) == 0) {
+       nub->getResources ();
+       fRTC = nub->mapDeviceMemoryWithIndex (0, kIOMapAnywhere | kIOMapInhibitCache);
++    } else if (compatible != nullptr && compatible->getLength () == sizeof ("google,goldfish-battery") &&
++               memcmp (compatible->getBytesNoCopy (), "google,goldfish-battery", sizeof ("google,goldfish-battery")) == 0) {
++      nub->getResources ();
++      if (fBatteryMap == nullptr) {
++        fBatteryMap = nub->mapDeviceMemoryWithIndex (0, kIOMapAnywhere | kIOMapInhibitCache);
++      }
+     }
+     nub->registerService ();
+     nub->release ();
+@@ -140,6 +395,90 @@ long ArmDTPlatform::getGMTTimeOfDay (void)
    return seconds;
  }
  
-+void ArmDTPlatform::initGoldfishBattery (void)
++static bool dtCompatibleMatches (IOService *provider, const char *needle)
++{
++  if (provider == nullptr || needle == nullptr) {
++    return false;
++  }
++  OSData *compat = OSDynamicCast (OSData, provider->getProperty ("compatible"));
++  if (compat == nullptr || compat->getLength () == 0) {
++    return false;
++  }
++  const char *buf = static_cast<const char *> (compat->getBytesNoCopy ());
++  const unsigned int len = compat->getLength ();
++  const size_t nlen = strlen (needle);
++  unsigned int pos = 0;
++  while (pos < len) {
++    unsigned int end = pos;
++    while (end < len && buf[end] != '\0') {
++      end++;
++    }
++    if ((end - pos) == nlen && memcmp (buf + pos, needle, nlen) == 0) {
++      return true;
++    }
++    pos = end + 1;
++  }
++  return false;
++}
++
++void ArmDTPlatform::initGoldfishBattery (IOService *provider)
 +{
 +  unsigned batEnable = 1;
 +  PE_parse_boot_argn ("droidvm-battery", &batEnable, sizeof (batEnable));
 +  if (batEnable == 0) {
++    if (fBatteryMap != nullptr) {
++      fBatteryMap->release ();
++      fBatteryMap = nullptr;
++    }
 +    return;
 +  }
-+  IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress (
-+      kGoldfishBatPhys, kGoldfishBatSize, kIODirectionInOut);
-+  if (desc == nullptr) {
-+    return;
-+  }
-+  IOMemoryMap *map = desc->map (kIOMapAnywhere | kIOMapInhibitCache);
-+  desc->release ();
++  IOMemoryMap *map = fBatteryMap;
++  fBatteryMap = nullptr;
++  bool fromDt = (map != nullptr);
 +  if (map == nullptr) {
-+    return;
++    // Only fall back to fixed low-MMIO 0x9000 on crosvm/Gunyah ADTs that predate
++    // /arm-io/battery; never probe 0x9000 on QEMU virt where it aliases NOR flash.
++    if (!dtCompatibleMatches (provider, "droidvm,crosvm-gunyah")) {
++      return;
++    }
++    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress (
++        kGoldfishBatFallbackPhys, kGoldfishBatSize, kIODirectionInOut);
++    if (desc == nullptr) {
++      return;
++    }
++    map = desc->map (kIOMapAnywhere | kIOMapInhibitCache);
++    desc->release ();
++    if (map == nullptr) {
++      return;
++    }
 +  }
 +  const uintptr_t base = map->getVirtualAddress ();
 +  const uint32_t present = goldfishBatRead32 (base, kBatPresent);
@@ -297,7 +359,7 @@ index b6d41d0..bbc71bf 100644
 +  const uint32_t ac      = goldfishBatRead32 (base, kBatAcOnline);
 +  const uint32_t status  = goldfishBatRead32 (base, kBatStatus);
 +  if (present == 0U && cap == 0U && volt == 0U && ac == 0U && status == 0U) {
-+    IOLog ("ArmDTPlatform: Goldfish battery not present at 0x9000\n");
++    IOLog ("ArmDTPlatform: Goldfish battery not present (%s)\n", fromDt ? "DT" : "crosvm-gunyah 0x9000");
 +    map->release ();
 +    return;
 +  }
@@ -313,18 +375,18 @@ index b6d41d0..bbc71bf 100644
 +  }
 +  map->release (); // DroidVMGoldfishBattery retains its own reference
 +  fBattery = bat;
-+  IOLog ("ArmDTPlatform: Goldfish battery attached at 0x9000 (present=%u ac=%u status=%u cap=%u%%)\n",
-+      present, ac, status, cap);
++  IOLog ("ArmDTPlatform: Goldfish battery attached via %s (present=%u ac=%u status=%u cap=%u%%)\n",
++      fromDt ? "DT" : "crosvm-gunyah 0x9000", present, ac, status, cap);
 +}
 +
  static void platformStageReset (void)
  {
    // PSCI SYSTEM_RESET via the same SMC conduit as the entry reset probe.
-@@ -234,6 +518,7 @@ bool ArmDTPlatform::configure (IOService *provider)
+@@ -234,6 +573,7 @@ bool ArmDTPlatform::configure (IOService *provider)
      platformStageReset ();
    }
    registerService ();
-+  initGoldfishBattery ();
++  initGoldfishBattery (provider);
    if (platformStage == 5) {
      platformStageReset ();
    }
