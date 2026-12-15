@@ -40,9 +40,9 @@ index b6d41d0..1c9edcc 100644
 +
 +// Goldfish Battery MMIO driver for crosvm/Gunyah.
 +// Discovers its MMIO range from DT (`google,goldfish-battery`), falling back to
-+// fixed low-MMIO 0x9000 only when the root DT explicitly identifies crosvm/Gunyah
++// fixed low-MMIO 0x8000 only when the root DT explicitly identifies crosvm/Gunyah
 +// (`droidvm,crosvm-gunyah`), never on QEMU virt where 0x9000 is NOR flash.
-+static constexpr IOPhysicalAddress kGoldfishBatFallbackPhys = 0x9000ULL;
++static constexpr IOPhysicalAddress kGoldfishBatFallbackPhys = 0x8000ULL;
 +static constexpr IOByteCount       kGoldfishBatSize = 0x1000;
 +static constexpr uint32_t kBatIntStatus     = 0x00;
 +static constexpr uint32_t kBatIntEnable     = 0x04;
@@ -336,7 +336,7 @@ index b6d41d0..1c9edcc 100644
 +  fBatteryMap = nullptr;
 +  bool fromDt = (map != nullptr);
 +  if (map == nullptr) {
-+    // Only fall back to fixed low-MMIO 0x9000 on crosvm/Gunyah ADTs that predate
++    // Only fall back to fixed low-MMIO 0x8000 on crosvm/Gunyah ADTs that predate
 +    // /arm-io/battery; never probe 0x9000 on QEMU virt where it aliases NOR flash.
 +    if (!dtCompatibleMatches (provider, "droidvm,crosvm-gunyah")) {
 +      return;
@@ -359,7 +359,7 @@ index b6d41d0..1c9edcc 100644
 +  const uint32_t ac      = goldfishBatRead32 (base, kBatAcOnline);
 +  const uint32_t status  = goldfishBatRead32 (base, kBatStatus);
 +  if (present == 0U && cap == 0U && volt == 0U && ac == 0U && status == 0U) {
-+    IOLog ("ArmDTPlatform: Goldfish battery not present (%s)\n", fromDt ? "DT" : "crosvm-gunyah 0x9000");
++    IOLog ("ArmDTPlatform: Goldfish battery not present (%s)\n", fromDt ? "DT" : "crosvm-gunyah 0x8000");
 +    map->release ();
 +    return;
 +  }
@@ -376,7 +376,7 @@ index b6d41d0..1c9edcc 100644
 +  map->release (); // DroidVMGoldfishBattery retains its own reference
 +  fBattery = bat;
 +  IOLog ("ArmDTPlatform: Goldfish battery attached via %s (present=%u ac=%u status=%u cap=%u%%)\n",
-+      fromDt ? "DT" : "crosvm-gunyah 0x9000", present, ac, status, cap);
++      fromDt ? "DT" : "crosvm-gunyah 0x8000", present, ac, status, cap);
 +}
 +
  static void platformStageReset (void)
