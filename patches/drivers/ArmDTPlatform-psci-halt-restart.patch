@@ -1,0 +1,69 @@
+diff --git a/ArmDTPlatform.cpp b/ArmDTPlatform.cpp
+index 940a514..44c2581 100644
+--- a/ArmDTPlatform.cpp
++++ b/ArmDTPlatform.cpp
+@@ -479,6 +479,45 @@ void ArmDTPlatform::initGoldfishBattery (IOService *provider)
+       fromDt ? "DT" : "crosvm-gunyah 0x8000", present, ac, status, cap);
+ }
+ 
++static uint32_t gPsciConduit = 1; // 1 = hvc (crosvm/Gunyah), 2 = smc
++
++static void armdtPsciCall (uint64_t function)
++{
++  register uint64_t x0 __asm__ ("x0") = function;
++  register uint64_t x1 __asm__ ("x1") = 0;
++  register uint64_t x2 __asm__ ("x2") = 0;
++  register uint64_t x3 __asm__ ("x3") = 0;
++  if (gPsciConduit == 2) {
++    __asm__ volatile ("smc #0"
++        : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
++        :
++        : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++          "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++  } else {
++    __asm__ volatile ("hvc #0"
++        : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
++        :
++        : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++          "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++  }
++}
++
++static int armdtHaltRestart (unsigned int type)
++{
++  unsigned hold = 0;
++  if (PE_parse_boot_argn ("droidvm-reset-hold", &hold, sizeof (hold)) && hold != 0) {
++    return -1;
++  }
++  if (type == kPERestartCPU) {
++    kprintf ("ArmDTPlatform: PSCI SYSTEM_RESET (conduit=%s)\n", gPsciConduit == 2 ? "smc" : "hvc");
++    armdtPsciCall (0x84000009ULL);
++  } else if (type == kPEHaltCPU) {
++    kprintf ("ArmDTPlatform: PSCI SYSTEM_OFF (conduit=%s)\n", gPsciConduit == 2 ? "smc" : "hvc");
++    armdtPsciCall (0x84000008ULL);
++  }
++  return -1;
++}
++
+ static void platformStageReset (void)
+ {
+   // PSCI SYSTEM_RESET via the same SMC conduit as the entry reset probe.
+@@ -572,6 +611,18 @@ bool ArmDTPlatform::configure (IOService *provider)
+   if (platformProbe != 0 || platformStage == 4) {
+     platformStageReset ();
+   }
++  if (PE_halt_restart == nullptr) {
++    IORegistryEntry *psci = provider->childFromPath ("psci", gIODTPlane);
++    if (psci != nullptr) {
++      OSData *method = OSDynamicCast (OSData, psci->getProperty ("method"));
++      if (method != nullptr && method->getLength () >= 3 &&
++          memcmp (method->getBytesNoCopy (), "smc", 3) == 0) {
++        gPsciConduit = 2;
++      }
++      psci->release ();
++    }
++    PE_halt_restart = armdtHaltRestart;
++  }
+   registerService ();
+   initGoldfishBattery (provider);
+   if (platformStage == 5) {

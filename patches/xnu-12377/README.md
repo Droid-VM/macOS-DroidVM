@@ -49,3 +49,9 @@ process). With EnIB on, the arm64e libunwind's AUTIB of an arm64 frame's unsigne
 thrown in a plain arm64 process kills it. `NOJOP_SCTLR_KEYS` now names all four keys. Not run on a DroidVM guest: the same
 key state was measured and fixed on xnulinux (same k27 tree, its own EL0 entry path) on a FEAT_FPAC CPU; the series
 replays with `git am` to tree `3b65521`.
+
+`k27-psci-idle-standby.patch` follows `nojop-all-pac-keys-off.patch`. On Gunyah, bare `WFI` keeps idle vCPUs pinned inside
+the hypervisor without yielding the host thread back to Linux sleep, keeping host clusters elevated. `cpu_machine_idle_init()`
+probes `/psci` conduit (`hvc`/`smc`), `PSCI_VERSION`, and `PSCI_FEATURES` for `CPU_SUSPEND` (64-bit / 32-bit, selecting
+extended vs original standby StateID), and `cpu_idle()` issues standby `PSCI CPU_SUSPEND` with atomic fallback to `WFI`
+(controlled by boot-args `idle-psci`, `idle-psci-state`, `idle-psci-fn`).
