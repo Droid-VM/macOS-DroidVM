@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -120,23 +121,28 @@ def toolchain(args):
     if not (linux / 'bin/linux-toolchain.json').exists():
         run(sys.executable, COMPAT / 'scripts/setup-linux.py', 'build', '--sources', sources, '--sdk', sdk, '--output', linux,
             '--llvm-bin', llvm, '--jobs', args.jobs)
-    # AppleClang 15 (CLTools) unpacked, never installed, and the Darling image and container it runs in; configure records the
-    # container in bin/linux-toolchain.json and proves the compiler on the kernel's typed-allocation probes.
-    apple = linux / 'appleclang'
-    apple.mkdir(parents=True, exist_ok=True)
-    tool = [sys.executable, COMPAT / 'scripts/setup-appleclang.py']
-    run(*tool, 'fetch', '--directory', apple)
-    if not (apple / 'apple-tools').exists():
-        run(*tool, 'extract', '--directory', apple)
-    if subprocess.run(['docker', 'image', 'inspect', spec['image']], capture_output=True).returncode:
-        run(*tool, 'image', '--directory', apple, '--image', spec['image'])
-    if subprocess.run(['docker', 'inspect', spec['container']], capture_output=True).returncode:
-        run(*tool, 'start', '--directory', apple, '--image', spec['image'], '--container', spec['container'], '--workspace', ROOT)
-    config = json.loads((linux / 'bin/linux-toolchain.json').read_text())
-    if 'appleclang' not in config:
-        run(*tool, 'configure', '--directory', apple, '--toolchain', linux)
-    # ld-classic, the user-space linker (scripts/apple-ld.py), from the same CLTools package
-    run(sys.executable, ROOT / 'scripts/apple-ld.py', 'install')
+    # Darling/mldr only build on x86_64; on aarch64 the kernel builds with the host LLVM through bin26 (native_compile).
+    if platform.machine().lower() not in ('aarch64', 'arm64'):
+        # AppleClang 15 (CLTools) unpacked, never installed, and the Darling image and container it runs in; configure records
+        # the container in bin/linux-toolchain.json and proves the compiler on the kernel's typed-allocation probes.
+        apple = linux / 'appleclang'
+        apple.mkdir(parents=True, exist_ok=True)
+        tool = [sys.executable, COMPAT / 'scripts/setup-appleclang.py']
+        run(*tool, 'fetch', '--directory', apple)
+        if not (apple / 'apple-tools').exists():
+            run(*tool, 'extract', '--directory', apple)
+        if subprocess.run(['docker', 'image', 'inspect', spec['image']], capture_output=True).returncode:
+            run(*tool, 'image', '--directory', apple, '--image', spec['image'])
+        if subprocess.run(['docker', 'inspect', spec['container']], capture_output=True).returncode:
+            run(*tool, 'start', '--directory', apple, '--image', spec['image'], '--container', spec['container'], '--workspace', ROOT)
+        config = json.loads((linux / 'bin/linux-toolchain.json').read_text())
+        if 'appleclang' not in config:
+            run(*tool, 'configure', '--directory', apple, '--toolchain', linux)
+        # ld-classic, the user-space linker (scripts/apple-ld.py), from the same CLTools package
+        run(sys.executable, ROOT / 'scripts/apple-ld.py', 'install')
+    else:
+        print('WARNING: aarch64 host: AppleClang/ld-classic (Darling, x86_64-only) skipped; '
+              'user-space Mach-O linking (product.py gpu) is unavailable on this host', flush=True)
     # bin26: the kernel's adapters, on the host's LLVM 21 (native_compile) against the iPhoneOS 26.5 SDK
     bin26 = linux / 'bin26'
     bin26.mkdir(exist_ok=True)
@@ -180,6 +186,14 @@ def gunyah_mk():
     for include in ('/usr/include/x86_64-linux-gnu', '/usr/include'):
         text = text.replace(f' -I{DEV_ROOT}/toolchains/linux/host-deps{include}', '')
     text = text.replace(DEV_ROOT + '/toolchains/linux/host-deps', '').replace(DEV_ROOT, str(ROOT))
+    # the file was generated on x86_64: the host's multiarch triple for libbsd/libmd, and what an arm64 host lacks. The cctools
+    # 'foreign' mach/machine/*.h refuse to guess the architecture (__arm64__ is an Apple-target define, a Linux clang never sets it),
+    # and the host tools were written for a signed char (decomment: 'char bufchar' compared against EOF spins forever when it is
+    # unsigned, which is the arm64 default).
+    text = text.replace('x86_64-linux-gnu', subprocess.check_output(['cc', '-dumpmachine'], text=True).strip())
+    if platform.machine() in ('aarch64', 'arm64'):
+        text = text.replace('override LINUX_HOST_CFLAGS := ',
+                            'override LINUX_HOST_CFLAGS := -D__arm64__ -fsigned-char ')
     lines = []
     for line in text.splitlines():
         if line.startswith('override MEMORY_SIZE :='):
