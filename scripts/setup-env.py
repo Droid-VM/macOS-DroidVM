@@ -186,6 +186,14 @@ def gunyah_mk():
     for include in ('/usr/include/x86_64-linux-gnu', '/usr/include'):
         text = text.replace(f' -I{DEV_ROOT}/toolchains/linux/host-deps{include}', '')
     text = text.replace(DEV_ROOT + '/toolchains/linux/host-deps', '').replace(DEV_ROOT, str(ROOT))
+    # the file was generated on x86_64: the host's multiarch triple for libbsd/libmd, and what an arm64 host lacks. The cctools
+    # 'foreign' mach/machine/*.h refuse to guess the architecture (__arm64__ is an Apple-target define, a Linux clang never sets it),
+    # and the host tools were written for a signed char (decomment: 'char bufchar' compared against EOF spins forever when it is
+    # unsigned, which is the arm64 default).
+    text = text.replace('x86_64-linux-gnu', subprocess.check_output(['cc', '-dumpmachine'], text=True).strip())
+    if platform.machine() in ('aarch64', 'arm64'):
+        text = text.replace('override LINUX_HOST_CFLAGS := ',
+                            'override LINUX_HOST_CFLAGS := -D__arm64__ -fsigned-char ')
     lines = []
     for line in text.splitlines():
         if line.startswith('override MEMORY_SIZE :='):
